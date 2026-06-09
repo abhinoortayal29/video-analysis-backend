@@ -1,0 +1,9 @@
+torch
+torchvision
+torchaudio
+transformers
+openai-whisper
+opencv-python-headless
+numpy
+gradio
+ffmpeg-python
