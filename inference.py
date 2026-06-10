@@ -28,6 +28,14 @@ def install_ffmpeg():
         print("FFmpeg not found")
         return False
 
+def get_model():
+    global MODEL_DICT
+
+    if MODEL_DICT is None:
+        print("Loading model for first request...")
+        MODEL_DICT = model_fn(".")
+
+    return MODEL_DICT
 class VideoProcessor:
     def process_video(self, video_path):
         cap = cv2.VideoCapture(video_path)
@@ -206,7 +214,7 @@ def model_fn(model_dir):
     }
 
 # Load everything once when app starts
-MODEL_DICT = model_fn(".")
+MODEL_DICT = None
 
 def predict_fn(input_data, model_dict):
     model = model_dict['model']
@@ -284,9 +292,9 @@ def process_local_video(video_path):
     input_data = {'video_path': video_path}
 
     predictions = predict_fn(
-        input_data,
-        MODEL_DICT
-    )
+    input_data,
+    get_model()
+)
     
     return predictions
 
