@@ -9,6 +9,8 @@ import whisper
 from transformers import AutoTokenizer
 import sys
 import json
+import tempfile
+import uuid
 
 
 EMOTION_MAP = {0: "anger", 1: "disgust", 2: "fear",
@@ -82,19 +84,30 @@ class VideoProcessor:
 
 
 class AudioProcessor:
-    def extract_features(self, video_path, max_length=300):
-        audio_path = video_path.replace('.mp4', '.wav')
+    def extract_features(self, media_path, max_length=300,
+                         start_time=None, end_time=None):
+        # Works for mp4/webm/mov/ogg/etc. Never derive the wav name by
+        # replacing '.mp4' (that breaks browser webm chunks and can
+        # overwrite the input). Use a unique temp wav instead.
+        fd, audio_path = tempfile.mkstemp(suffix='.wav')
+        os.close(fd)
 
         try:
-            subprocess.run([
-                'ffmpeg',
-                '-i', video_path,
+            command = ['ffmpeg', '-y', '-i', media_path]
+            if start_time is not None:
+                command += ['-ss', str(start_time)]
+            if end_time is not None:
+                command += ['-to', str(end_time)]
+            command += [
                 '-vn',
                 '-acodec', 'pcm_s16le',
                 '-ar', '16000',
                 '-ac', '1',
                 audio_path
-            ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            ]
+            subprocess.run(
+                command, check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
             waveform, sample_rate = torchaudio.load(audio_path)
 
@@ -112,13 +125,13 @@ class AudioProcessor:
             mel_spec = mel_spectrogram(waveform)
 
             # Normalize
-            mel_spec = (mel_spec - mel_spec.mean()) / mel_spec.std()
+            mel_spec = (mel_spec - mel_spec.mean()) / (mel_spec.std() + 1e-6)
 
-            if mel_spec.size(2) < 300:
-                padding = 300 - mel_spec.size(2)
+            if mel_spec.size(2) < max_length:
+                padding = max_length - mel_spec.size(2)
                 mel_spec = torch.nn.functional.pad(mel_spec, (0, padding))
             else:
-                mel_spec = mel_spec[:, :, :300]
+                mel_spec = mel_spec[:, :, :max_length]
 
             return mel_spec
 
@@ -139,7 +152,8 @@ class VideoUtteranceProcessor:
     def extract_segment(self, video_path, start_time, end_time, temp_dir="/tmp"):
         os.makedirs(temp_dir, exist_ok=True)
         segment_path = os.path.join(
-            temp_dir, f"segment_{start_time}_{end_time}.mp4")
+            temp_dir,
+            f"segment_{start_time}_{end_time}_{uuid.uuid4().hex}.mp4")
 
         subprocess.run([
             "ffmpeg", "-i", video_path,
@@ -229,6 +243,7 @@ def predict_fn(input_data, model_dict):
     predictions = []
 
     for segment in result["segments"]:
+        segment_path = None
         try:
             segment_path = utterance_processor.extract_segment(
                 video_path,
@@ -281,7 +296,7 @@ def predict_fn(input_data, model_dict):
 
         finally:
             # Cleanup
-            if os.path.exists(segment_path):
+            if segment_path and os.path.exists(segment_path):
                 os.remove(segment_path)
     return {"utterances": predictions}
 
@@ -299,3 +314,105 @@ def process_local_video(video_path):
     return predictions
 
 
+
+
+def _predict_utterance(model_dict, text, video_frames, audio_features,
+                       start_time, end_time):
+    """Run one utterance through the existing fusion model.
+
+    video_frames: [30, 3, 224, 224]; audio_features: [1, 64, 300].
+    """
+    model = model_dict['model']
+    tokenizer = model_dict['tokenizer']
+    device = model_dict['device']
+
+    text_inputs = tokenizer(
+        text or "",
+        padding="max_length",
+        truncation=True,
+        max_length=128,
+        return_tensors="pt"
+    )
+    text_inputs = {k: v.to(device) for k, v in text_inputs.items()}
+    video_frames = video_frames.unsqueeze(0).to(device)
+    audio_features = audio_features.unsqueeze(0).to(device)
+
+    with torch.inference_mode():
+        outputs = model(text_inputs, video_frames, audio_features)
+        emotion_probs = torch.softmax(outputs["emotions"], dim=1)[0]
+        sentiment_probs = torch.softmax(outputs["sentiments"], dim=1)[0]
+        emotion_values, emotion_indices = torch.topk(emotion_probs, 3)
+        sentiment_values, sentiment_indices = torch.topk(sentiment_probs, 3)
+
+    return {
+        "start_time": start_time,
+        "end_time": end_time,
+        "text": text,
+        "emotions": [
+            {"label": EMOTION_MAP[idx.item()], "confidence": conf.item()}
+            for idx, conf in zip(emotion_indices, emotion_values)
+        ],
+        "sentiments": [
+            {"label": SENTIMENT_MAP[idx.item()], "confidence": conf.item()}
+            for idx, conf in zip(sentiment_indices, sentiment_values)
+        ],
+    }
+
+
+def process_local_audio(audio_path):
+    """Mic-only (audio + text) testing path.
+
+    Whisper supplies the text and the audio encoder supplies voice
+    features. The video branch receives blank frames in the exact shape
+    it expects ([30, 3, 224, 224]), because the trained model always
+    takes three modalities. Accuracy in this mode is unknown and must
+    not be presented as equal to the full multimodal pipeline.
+    """
+    model_dict = get_model()
+    result = model_dict['transcriber'].transcribe(
+        audio_path, word_timestamps=True)
+
+    segments = result.get("segments") or []
+    if not segments and (result.get("text") or "").strip():
+        segments = [{
+            "start": 0.0,
+            "end": 0.0,
+            "text": result["text"].strip(),
+        }]
+
+    audio_processor = AudioProcessor()
+    blank_video = torch.zeros(30, 3, 224, 224)
+    predictions = []
+
+    for segment in segments:
+        try:
+            # Trim to the utterance when Whisper gave real timestamps.
+            if segment["end"] > segment["start"]:
+                audio_features = audio_processor.extract_features(
+                    audio_path,
+                    start_time=segment["start"],
+                    end_time=segment["end"],
+                )
+            else:
+                audio_features = audio_processor.extract_features(audio_path)
+
+            predictions.append(_predict_utterance(
+                model_dict,
+                segment["text"],
+                blank_video,
+                audio_features,
+                segment["start"],
+                segment["end"],
+            ))
+        except Exception as e:
+            print("Audio segment failed inference: " + str(e))
+
+    return {"utterances": predictions}
+
+
+def process_local_live(media_path, mode):
+    if mode == "camera":
+        return process_local_video(media_path)
+    if mode == "mic":
+        return process_local_audio(media_path)
+    raise ValueError("mode must be 'camera' or 'mic'")

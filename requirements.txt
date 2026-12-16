@@ -7,4 +7,6 @@ opencv-python-headless
 numpy
 gradio
 ffmpeg-python
-torchcodec
+torchcodecfastapi
+uvicorn[standard]
+python-multipart
